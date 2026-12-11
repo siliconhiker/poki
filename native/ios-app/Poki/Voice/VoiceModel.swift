@@ -3549,7 +3549,7 @@ final class VoiceModel {
             if goalTracker.activeGoal?.stopped == true {
                 return ("Blocked: goal was stopped by the user. Do not continue.", true, nil)
             }
-            let answer = Self.localTool(name)
+            let answer = await Self.answerLocalTool(name, arguments: arguments)
             let endMoment = time.moment()
             let timing = makeCallTiming(
                 call: codexCall, actionIndex: actionIndex, actionHost: .phoneLocal, state: .done,
@@ -3855,7 +3855,7 @@ final class VoiceModel {
                 }
             } else if local {
                 dispatchMoment = time.moment()
-                output = Self.localTool(call.name)
+                output = await Self.answerLocalTool(call.name, arguments: call.arguments)
                 hostDurationMS = VoiceTurnTiming.elapsedMS(from: dispatchMoment, to: time.moment())
             } else if let bridge {
                 var macRoundtripMS = 0
@@ -4313,7 +4313,7 @@ final class VoiceModel {
             if goalTracker.activeGoal?.stopped == true {
                 return PokiCore.ToolAnswer(text: "Blocked: goal was stopped by the user. Do not continue.", jpeg: nil, isError: true)
             }
-            let answer = Self.localTool(name)
+            let answer = await Self.answerLocalTool(name, arguments: arguments)
             let endMoment = time.moment()
             let obs = VoiceTurnTiming.observationSource(
                 name: name, actionHost: .phoneLocal, state: .done,
@@ -5253,6 +5253,13 @@ final class VoiceModel {
 
     /// PokiCore's tools, answered on this phone through the runner.
     static let phoneTools: Set<String> = ["look", "do", "open_app"]
+
+    /// Tools the phone answers itself: localTool, plus save_idea, which hands one line to Obsidian.
+    static func answerLocalTool(_ name: String, arguments: String) async -> String {
+        guard name == ObsidianIdeas.name else { return localTool(name) }
+        let answer = await ObsidianIdeas.perform(arguments: arguments)
+        return answer.isError ? "error: \(answer.text)" : answer.text
+    }
 
     /// Tools the phone answers itself. They change nothing.
     static func localTool(_ name: String) -> String {
