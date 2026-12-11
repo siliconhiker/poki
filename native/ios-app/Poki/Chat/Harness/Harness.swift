@@ -400,7 +400,7 @@ enum Harness {
                                        resultCardMode: resultCardMode)
         if !inSplitView {
             let webTools = includeMemoryAttribution ? WebTools.specs.map(withActionMemoryIDs) : WebTools.specs
-            let extra = resultCardMode == .none ? [findApp] : [findApp, getScreenshot]
+            let extra = (resultCardMode == .none ? [findApp] : [findApp, getScreenshot]) + [ObsidianIdeas.spec]
             // Screen History reaches Poki's chat through personal_context only (SensesContext).
             return catalogTools(includeScreenHistory: false, includeMemoryAttribution: includeMemoryAttribution) + extra + webTools + senses + [hideLiveActivity] + taskTools
         }

@@ -1756,6 +1756,8 @@ final class ChatModel {
                 guard let self, self.runToken == taskToken, !self.stopAsked else { return }
                 self.recordMemoryUse(ids)
             })
+        case ObsidianIdeas.name:
+            return await ObsidianIdeas.perform(arguments: call.arguments)
         case "find_app":
             let found = await InstalledApps.shared.findResult(name: args["name"] as? String, purpose: args["purpose"] as? String)
             for id in found.bundleIDs {

@@ -64,7 +64,7 @@ enum VoiceDirect {
     /// The voice model the owner picked under their account's Live Voice settings.
     static var model: String { model(in: .live) }
     static func model(in storage: PokiStorage = .live) -> String { ModelCatalog.voiceModelID(for: settingsAccount(in: storage), storage: storage) }
-    static let localTools = ["get_ios_version", "look", "open_app", "do"]
+    static let localTools = ["get_ios_version", "look", "open_app", "do", ObsidianIdeas.name]
     private static let liveBackend = "gpt-6-luna"
 
     private static let routePreferenceKey = "voice.route.preference"
@@ -215,6 +215,7 @@ enum VoiceDirect {
                             "required": ["app"], "additionalProperties": false]],
             ["type": "function", "name": "do", "description": doDescription + phoneToolGuidance,
              "parameters": ["type": "object", "properties": ["actions": ["type": "array", "items": ["type": "object"]]], "required": ["actions"], "additionalProperties": false]],
+            ObsidianIdeas.voiceDefinition,
         ] + macTools.voiceToolDefinitions()
     }
 
