@@ -1,5 +1,6 @@
 import PiSwiftMCP
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Settings › Connectors: one list for every connector, built from the registry (`MCPConnector.presets`
 /// and the owner's own), so a new service is a new descriptor, not a new page. Connected ones come
@@ -10,6 +11,7 @@ struct ConnectorsView: View {
 
     var body: some View {
         List {
+            ObsidianVaultSection()
             if !store.connected.isEmpty {
                 Section {
                     ForEach(store.connected) { connector in
@@ -724,6 +726,46 @@ struct CustomConnectorDetails: View {
             finish()
         } catch {
             problem = MCPConnectorError.words(error)
+        }
+    }
+}
+
+/// Settings › Connectors › Obsidian Vault: the vault folder Poki may read paper notes from and add
+/// spoken comments to. The owner picks it once; Poki keeps a bookmark to it.
+struct ObsidianVaultSection: View {
+    @State private var vault = ObsidianVault.shared
+    @State private var picking = false
+    @State private var problem: String?
+
+    var body: some View {
+        Section {
+            Button { picking = true } label: {
+                LabeledContent {
+                    Text(verbatim: vault.name ?? "选择文件夹").foregroundStyle(vault.isSet ? Color.secondary : Color.blue)
+                } label: {
+                    Label { Text(verbatim: "Obsidian 库") } icon: { Image(systemName: "books.vertical") }
+                }
+            }
+            .foregroundStyle(Color(.label))
+            if vault.isSet {
+                Button(role: .destructive) { vault.forget() } label: { Text(verbatim: "不再使用这个库") }
+            }
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+            }
+        } footer: {
+            Group {
+                Text(verbatim: "选 iCloud 云盘 › Obsidian 里的库文件夹。之后在聊天里说“读一下某篇论文”“读给我听”“记下我的点评”，Poki 会直接读写这个库里的笔记，添加点评前会先问你。")
+            }
+            .settingsFooter()
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+            do {
+                try vault.choose(try result.get())
+                problem = nil
+            } catch {
+                problem = error.localizedDescription
+            }
         }
     }
 }
