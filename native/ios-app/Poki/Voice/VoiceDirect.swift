@@ -64,7 +64,7 @@ enum VoiceDirect {
     /// The voice model the owner picked under their account's Live Voice settings.
     static var model: String { model(in: .live) }
     static func model(in storage: PokiStorage = .live) -> String { ModelCatalog.voiceModelID(for: settingsAccount(in: storage), storage: storage) }
-    static let localTools = ["get_ios_version", "look", "open_app", "do", ObsidianIdeas.name]
+    static let localTools = ["get_ios_version", "look", "open_app", "do", ObsidianIdeas.name] + VaultActions.voiceNames
     private static let liveBackend = "gpt-6-luna"
 
     private static let routePreferenceKey = "voice.route.preference"
@@ -200,6 +200,15 @@ enum VoiceDirect {
         """ : ""
     }
 
+    /// Live voice and its backend: the owner's Obsidian vault, once picked in Settings › Connectors.
+    private static var vaultNote: String {
+        VaultActions.hasVault ? "\n\n# Obsidian vault\n- The owner's paper notes are in their Obsidian vault on this iPhone (001-input/PaperRead/PaperNotes/). For a paper: vault_find_notes with words from its title, vault_read_note, then explain it by voice in plain sentences. When the owner gives a comment on the paper, record it with vault_append_note in their own words; say it was added only after the tool confirms. For a question about a paper, the answer is the explanation itself in a few short spoken sentences, not a one-line status." : ""
+    }
+
+    private static var vaultDelegationNote: String {
+        VaultActions.hasVault ? "\n- Also delegate questions about the owner's papers or Obsidian notes, and comments they want recorded on a paper, with their exact words; then speak the explanation the backend returns." : ""
+    }
+
     private static let phoneToolGuidance = " Works even if the iPhone is locked; Poki checks the owner's Automatic Unlock setting before acting."
 
     private static let empty: [String: Any] = ["type": "object", "properties": [String: Any](), "additionalProperties": false]
@@ -216,7 +225,7 @@ enum VoiceDirect {
             ["type": "function", "name": "do", "description": doDescription + phoneToolGuidance,
              "parameters": ["type": "object", "properties": ["actions": ["type": "array", "items": ["type": "object"]]], "required": ["actions"], "additionalProperties": false]],
             ObsidianIdeas.voiceDefinition,
-        ] + macTools.voiceToolDefinitions()
+        ] + VaultActions.voiceDefinitions + macTools.voiceToolDefinitions()
     }
 
     static var codexTools: [[String: Any]] {
@@ -247,7 +256,7 @@ enum VoiceDirect {
         let prompt = VoiceBehaviorSpec.shared.build(role: .realtime, language: AppLocalization.language, tools: exposedNames, host: .phone)
         return [
             "type": "realtime", "model": account == .openai && selected.hasPrefix("gpt-live-") ? ModelCatalog.voiceRealtime : selected,
-            "instructions": prompt.text + macTaskInstructions(macTools), "output_modalities": ["audio"],
+            "instructions": prompt.text + macTaskInstructions(macTools) + vaultNote, "output_modalities": ["audio"],
             "audio": [
                 "input": ["turn_detection": ["type": "server_vad", "silence_duration_ms": 450, "prefix_padding_ms": 300, "threshold": 0.5, "create_response": true, "interrupt_response": true],
                           "noise_reduction": ["type": "near_field"], "transcription": ["model": "gpt-4o-mini-transcribe"]],
@@ -269,10 +278,10 @@ enum VoiceDirect {
         let macDelegationNote = macTools.isConfigured ? "\n\nAlso delegate tasks for the user's paired Mac to the backend and report only verified results or failures." : ""
         let live: [String: Any] = [
             "model": model,
-            "instructions": voicePrompt.text + macDelegationNote,
+            "instructions": voicePrompt.text + macDelegationNote + vaultDelegationNote,
             "audio": ["output": ["voice": resolvedVoice.rawValue]],
             "delegation": ["type": "responses", "acknowledgement_delay_ms": 800, "responses": [
-                "model": liveBackend, "instructions": executorPrompt.text + macTaskInstructions(macTools), "tool_choice": "auto",
+                "model": liveBackend, "instructions": executorPrompt.text + macTaskInstructions(macTools) + vaultNote, "tool_choice": "auto",
                 "tools": activeTools.map { $0.merging(["strict": false]) { _, value in value } },
                 "parallel_tool_calls": false, "reasoning": ["effort": "low"],
             ]],
@@ -310,7 +319,7 @@ enum VoiceDirect {
                 "type": "function",
                 "name": delegatePhoneTask,
                 "behavior": "NON_BLOCKING",
-                "description": "Delegate a \(targetScope) screen-reading or control task to Poki's reasoning backend. Pass the user's complete goal and any constraints (such as do not send yet). Never call raw phone tools yourself.",
+                "description": "Delegate a \(targetScope) screen-reading or control task\(VaultActions.hasVault ? ", or a question about the owner's paper notes in Obsidian" : "") to Poki's reasoning backend. Pass the user's complete goal and any constraints (such as do not send yet). Never call raw phone tools yourself.",
                 "parameters": [
                     "type": "object",
                     "properties": [
@@ -343,7 +352,7 @@ enum VoiceDirect {
 
 
         # Delegation
-        - Call \(delegatePhoneTask) with the user's full goal and constraints for any screen question or phone action. Wait for its tool response before stating any outcome.\(macDelegationNote)
+        - Call \(delegatePhoneTask) with the user's full goal and constraints for any screen question or phone action. Wait for its tool response before stating any outcome.\(macDelegationNote)\(vaultDelegationNote)
         - After calling \(delegatePhoneTask), stop speaking after your one short opening sentence and stay silent until the tool response arrives.
         - When \(delegatePhoneTask) returns, speak only the concise verified result or blocker from that response. Never repeat or re-read an earlier sentence.
         - On an explicit stop or cancel request ("停", "取消", "先别发了", "stop"), call \(cancelCurrentTask) silently without speaking first.
@@ -373,7 +382,7 @@ enum VoiceDirect {
         - When the request refers to the current screen or foreground app, act directly in that app without switching apps or re-opening it unless necessary.
         - Return one concise sentence summarizing the verified outcome or blocker for the voice assistant to speak aloud.
         """
-        return prompt.text + macTaskInstructions(macTools) + executionNote
+        return prompt.text + macTaskInstructions(macTools) + executionNote + vaultNote
     }
 
     @MainActor

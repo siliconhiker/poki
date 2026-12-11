@@ -493,6 +493,10 @@ final class AppModel {
                 })
             }
         }
+        // A voice call's comment for the Obsidian vault goes through the same approvals as a connector's step.
+        VaultTools.voiceClearance = { connector, summary, always in
+            await core.clearConnectorStep(connector: connector, summary: summary, always: always, waiting: VoiceModel.approvalWait).mayTap
+        }
         voice = VoiceModel(clearTap: { text, bundle, name in await core.clearTap(on: text, inApp: bundle, named: name, waiting: VoiceModel.approvalWait) },
                            phoneTool: { name, arguments, cancellation in
                                let result = await runVoicePhoneTool(name, arguments, cancellation)

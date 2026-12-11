@@ -5256,6 +5256,10 @@ final class VoiceModel {
 
     /// Tools the phone answers itself: localTool, plus save_idea, which hands one line to Obsidian.
     static func answerLocalTool(_ name: String, arguments: String) async -> String {
+        if VaultActions.voiceNames.contains(name) {
+            let answer = await VaultActions.runForVoice(name, arguments: arguments)
+            return answer.isError ? "error: \(answer.text)" : answer.text
+        }
         guard name == ObsidianIdeas.name else { return localTool(name) }
         let answer = await ObsidianIdeas.perform(arguments: arguments)
         return answer.isError ? "error: \(answer.text)" : answer.text

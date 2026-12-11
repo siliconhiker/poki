@@ -1,9 +1,11 @@
 import AVFoundation
 import Foundation
+import ImageIO
 import Observation
 import PDFKit
 import PiSwiftAgent
 import PiSwiftAI
+import UniformTypeIdentifiers
 
 /// The owner's Obsidian vault, picked once in Settings › Connectors (the folder picker hands Poki a
 /// security-scoped URL; Poki keeps it as a bookmark). With it the chat can find, read and comment on
@@ -150,6 +152,56 @@ enum VaultFiles {
         return try result.get()
     }
 
+    /// A picture a note embeds, found next to the note, at a vault path, or anywhere in the vault by
+    /// name (Obsidian resolves embeds by name), as a JPEG at most 1600 points on its long side.
+    static func image(_ target: String, note: String?) throws -> (path: String, jpeg: Data) {
+        try withVault { root in
+            let name = target.components(separatedBy: "|").first?.trimmingCharacters(in: .whitespaces) ?? target
+            var candidates: [String] = []
+            if let note { candidates.append(((note as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name)) }
+            candidates.append(name)
+            let fm = FileManager.default
+            var hit: URL?
+            for path in candidates {
+                if let url = try? file(path, in: root), fm.fileExists(atPath: url.path) || fm.fileExists(atPath: placeholder(url).path) { hit = url; break }
+            }
+            if hit == nil {
+                let wanted = (name as NSString).lastPathComponent
+                let walk = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [])
+                while let url = walk?.nextObject() as? URL {
+                    if [".obsidian", ".trash", ".git"].contains(url.lastPathComponent) { walk?.skipDescendants(); continue }
+                    let real = url.lastPathComponent.hasPrefix(".") && url.lastPathComponent.hasSuffix(".icloud")
+                        ? String(url.lastPathComponent.dropFirst().dropLast(7)) : url.lastPathComponent
+                    if real == wanted { hit = url.deletingLastPathComponent().appending(path: real); break }
+                }
+            }
+            guard let url = hit else { throw VaultError.missing(name) }
+            try? fm.startDownloadingUbiquitousItem(at: url)
+            var failure: NSError?
+            var data: Data?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &failure) { data = try? Data(contentsOf: $0) }
+            if let failure { throw failure }
+            guard let data, let jpeg = scaledJPEG(data) else { throw VaultError.unreadable(name) }
+            let base = root.standardizedFileURL.path + "/"
+            return (String(url.standardizedFileURL.path.dropFirst(base.count)), jpeg)
+        }
+    }
+
+    private static func placeholder(_ url: URL) -> URL {
+        url.deletingLastPathComponent().appending(path: "." + url.lastPathComponent + ".icloud")
+    }
+
+    private static func scaledJPEG(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                       kCGImageSourceThumbnailMaxPixelSize: 1600] as CFDictionary
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? out as Data : nil
+    }
+
     /// Adds `block` at the end of an existing Markdown note, in one coordinated write.
     static func append(_ path: String, block: String) throws {
         try withVault { root in
@@ -205,90 +257,138 @@ enum ReadAloud {
     static func stop() { speaker.stopSpeaking(at: .immediate) }
 }
 
+/// The vault tools' work, shared by the chat (as pi tools) and live voice (as Realtime functions).
+enum VaultActions {
+    struct Answer: Sendable {
+        var text: String
+        var isError = false
+        var jpeg: Data? = nil
+    }
+
+    static let find = "vault_find_notes"
+    static let read = "vault_read_note"
+    static let append = "vault_append_note"
+    static let image = "vault_view_image"
+    /// What live voice gets: no pictures (voice models answer by voice) and no read_aloud (they already speak).
+    static let voiceNames = [find, read, append]
+
+    static let descriptions: [String: String] = [
+        find: "Find Markdown or PDF notes in the owner's Obsidian vault whose path contains every word of query (case-insensitive). Empty query lists the newest notes. Answers vault-relative paths, newest first. Paper notes are under 001-input/PaperRead/PaperNotes/.",
+        read: "Read a note (Markdown, or a PDF's text) from the owner's Obsidian vault by its vault-relative path from vault_find_notes. Long notes come in parts: pass offset to continue. Pictures appear as ![[00_assets/name.png|description]]; vault_view_image shows one.",
+        append: "Append the owner's comment on a paper to the end of that paper's Markdown note in their Obsidian vault, under a dated \"口头点评\" heading. Only when the owner gives a comment to record. path: the note's vault-relative path. comment: the owner's words, lightly cleaned of filler, never summarized away.",
+        image: "Look at a picture embedded in a vault note (an architecture figure, a results chart). image: the embed's target as written in the note, such as 00_assets/hmg-protocol.png. note: the vault-relative path of the note that embeds it, so a relative image path resolves next to it.",
+    ]
+
+    static let schemas: [String: [String: Any]] = [
+        find: object(["query": ["type": "string"], "limit": ["type": "integer"]], ["query"]),
+        read: object(["path": ["type": "string"], "offset": ["type": "integer"]], ["path"]),
+        append: object(["path": ["type": "string"], "comment": ["type": "string"]], ["path", "comment"]),
+        image: object(["image": ["type": "string"], "note": ["type": "string"]], ["image"]),
+    ]
+
+    private static func object(_ properties: [String: Any], _ required: [String]) -> [String: Any] {
+        ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
+    }
+
+    /// Whether a vault is set, readable off the main actor (for the voice session's tool list).
+    static var hasVault: Bool { (try? ObsidianVault.resolve()) != nil }
+
+    /// Live voice's function definitions for the vault, empty until the owner picks one.
+    static var voiceDefinitions: [[String: Any]] {
+        guard hasVault else { return [] }
+        return voiceNames.map { ["type": "function", "name": $0, "description": descriptions[$0]!, "parameters": schemas[$0]!] }
+    }
+
+    static func run(_ name: String, _ args: [String: Any], clear: ConnectorTools.Clearance?) async -> Answer {
+        do {
+            switch name {
+            case find:
+                let query = args["query"] as? String ?? ""
+                let limit = min(max(args["limit"] as? Int ?? 20, 1), 60)
+                let hits = try await Task.detached { try VaultFiles.find(query, limit: limit) }.value
+                guard !hits.isEmpty else { return Answer(text: "No notes match \"\(query)\". Try fewer or other words from the title.") }
+                return Answer(text: hits.map { "\($0.path)  (\($0.modified.formatted(date: .abbreviated, time: .omitted)))" }.joined(separator: "\n"))
+            case read:
+                let path = args["path"] as? String ?? ""
+                let offset = args["offset"] as? Int ?? 0
+                let part = try await Task.detached { try VaultFiles.read(path, offset: offset, limit: 16_000) }.value
+                let end = offset + part.text.count
+                let tail = end < part.total ? "\n\n[characters \(offset)–\(end) of \(part.total); call again with offset \(end) for more]" : ""
+                return Answer(text: part.text + tail)
+            case append:
+                let path = args["path"] as? String ?? ""
+                let comment = (args["comment"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !comment.isEmpty else { return Answer(text: "The comment is empty.", isError: true) }
+                if let clear {
+                    let note = (path as NSString).lastPathComponent
+                    let allowed = await clear("Obsidian", AppLocalization.text(LocalizedStringResource("Add a comment to \(note)")), false)
+                    guard allowed else { return Answer(text: "The owner did not approve adding this comment. Nothing was written.", isError: true) }
+                }
+                let block = VaultFiles.commentBlock(comment)
+                try await Task.detached { try VaultFiles.append(path, block: block) }.value
+                await MainActor.run { AppLog.shared.add("connector", "obsidian append: ok") }
+                return Answer(text: "Added to \(path):\n\(block)")
+            case image:
+                let target = args["image"] as? String ?? ""
+                let note = args["note"] as? String
+                let found = try await Task.detached { try VaultFiles.image(target, note: note) }.value
+                return Answer(text: "The picture \(found.path) is attached.", jpeg: found.jpeg)
+            default:
+                return Answer(text: "Unknown vault tool \(name).", isError: true)
+            }
+        } catch {
+            return Answer(text: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription, isError: true)
+        }
+    }
+
+    /// Live voice: the arguments arrive as a JSON string. Comments still go through Poki's approvals.
+    @MainActor static func runForVoice(_ name: String, arguments: String) async -> Answer {
+        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
+        return await run(name, args, clear: VaultTools.voiceClearance ?? { _, _, _ in false })
+    }
+}
+
 /// The vault's tools for the chat's loop, present only once a vault is set.
 @MainActor
 enum VaultTools {
+    /// Poki's approvals for a voice call's comment, set by the app at launch.
+    static var voiceClearance: ConnectorTools.Clearance?
+
     static func tools(clear: @escaping ConnectorTools.Clearance) -> [AgentTool] {
         guard ObsidianVault.shared.isSet else { return [] }
-        return [find, read, append(clear: clear), readAloud]
+        let names = [VaultActions.find, VaultActions.read, VaultActions.append, VaultActions.image]
+        return names.map { tool($0, clear: clear) } + [readAloud]
     }
 
     static let instructions = """
     # Obsidian vault
-    The owner's Obsidian vault (synced with their Mac) is on this iPhone; use the vault_ tools, not the phone's screen, for notes in it. \
+    The owner's Obsidian vault (synced with their Mac) is on this iPhone; use the vault_ tools, not the phone's screen or the Obsidian app, for notes in it. \
     Paper notes live under 001-input/PaperRead/PaperNotes/ (daily picks under 001-input/PaperRead/DailyPapers/). \
     To discuss a paper: vault_find_notes with words from its title, vault_read_note, then answer from the note. \
+    When explaining a figure the note embeds, look at it with vault_view_image first. \
     When the owner asks to hear it, call read_aloud with the spoken text (plain sentences, no Markdown). \
     When the owner gives a comment on the paper, append it with vault_append_note to that paper's note, in their own words, lightly cleaned of filler.
     """
-
-    private static func object(_ properties: [String: Any], _ required: [String]) -> [String: AnyCodable] {
-        ["type": "object", "properties": properties, "required": required, "additionalProperties": false].mapValues { AnyCodable($0) }
-    }
 
     private nonisolated static func text(_ string: String, error: Bool = false) -> AgentToolResult {
         AgentToolResult(content: [.text(TextContent(text: string))], isError: error)
     }
 
-    private nonisolated static func failed(_ error: Error) -> AgentToolResult {
-        text((error as? LocalizedError)?.errorDescription ?? error.localizedDescription, error: true)
-    }
-
-    private static let find = AgentTool(
-        label: "Find notes", name: "vault_find_notes",
-        description: "Find Markdown or PDF notes in the owner's Obsidian vault whose path contains every word of query (case-insensitive). Empty query lists the newest notes. Answers vault-relative paths, newest first.",
-        parameters: object(["query": ["type": "string"], "limit": ["type": "integer"]], ["query"])
-    ) { _, params, _, _ in
-        let query = params["query"]?.value as? String ?? ""
-        let limit = min(max(params["limit"]?.value as? Int ?? 20, 1), 60)
-        do {
-            let hits = try await Task.detached { try VaultFiles.find(query, limit: limit) }.value
-            guard !hits.isEmpty else { return text("No notes match \"\(query)\". Try fewer or other words from the title.") }
-            return text(hits.map { "\($0.path)  (\($0.modified.formatted(date: .abbreviated, time: .omitted)))" }.joined(separator: "\n"))
-        } catch { return failed(error) }
-    }
-
-    private static let read = AgentTool(
-        label: "Read note", name: "vault_read_note",
-        description: "Read a note (Markdown, or a PDF's text) from the owner's Obsidian vault by its vault-relative path from vault_find_notes. Long notes come in parts: pass offset to continue.",
-        parameters: object(["path": ["type": "string"], "offset": ["type": "integer"]], ["path"])
-    ) { _, params, _, _ in
-        let path = params["path"]?.value as? String ?? ""
-        let offset = params["offset"]?.value as? Int ?? 0
-        let size = 16_000
-        do {
-            let part = try await Task.detached { try VaultFiles.read(path, offset: offset, limit: size) }.value
-            let end = offset + part.text.count
-            let tail = end < part.total ? "\n\n[characters \(offset)–\(end) of \(part.total); call again with offset \(end) for more]" : ""
-            return text(part.text + tail)
-        } catch { return failed(error) }
-    }
-
-    private static func append(clear: @escaping ConnectorTools.Clearance) -> AgentTool {
-        AgentTool(
-            label: "Add comment", name: "vault_append_note",
-            description: "Append the owner's comment on a paper to the end of that paper's Markdown note in their Obsidian vault, under a dated \"口头点评\" heading. path: the note's vault-relative path. comment: the owner's words.",
-            parameters: object(["path": ["type": "string"], "comment": ["type": "string"]], ["path", "comment"])
-        ) { _, params, _, _ in
-            let path = params["path"]?.value as? String ?? ""
-            let comment = (params["comment"]?.value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !comment.isEmpty else { return text("The comment is empty.", error: true) }
-            let note = (path as NSString).lastPathComponent
-            let allowed = await clear("Obsidian", AppLocalization.text(LocalizedStringResource("Add a comment to \(note)")), false)
-            guard allowed else { return text("The owner did not approve adding this comment. Nothing was written.", error: true) }
-            do {
-                let block = VaultFiles.commentBlock(comment)
-                try await Task.detached { try VaultFiles.append(path, block: block) }.value
-                await MainActor.run { AppLog.shared.add("connector", "obsidian append: ok") }
-                return text("Added to \(path):\n\(block)")
-            } catch { return failed(error) }
+    private static func tool(_ name: String, clear: @escaping ConnectorTools.Clearance) -> AgentTool {
+        let labels = [VaultActions.find: "Find notes", VaultActions.read: "Read note", VaultActions.append: "Add comment", VaultActions.image: "View picture"]
+        return AgentTool(label: labels[name] ?? name, name: name, description: VaultActions.descriptions[name] ?? name,
+                         parameters: (VaultActions.schemas[name] ?? [:]).mapValues { AnyCodable($0) }) { _, params, _, _ in
+            let answer = await VaultActions.run(name, params.mapValues(\.value), clear: clear)
+            var content: [ContentBlock] = [.text(TextContent(text: answer.text))]
+            if let jpeg = answer.jpeg { content.append(.image(ImageContent(data: jpeg.base64EncodedString(), mimeType: "image/jpeg"))) }
+            return AgentToolResult(content: content, isError: answer.isError)
         }
     }
 
     private static let readAloud = AgentTool(
         label: "Read aloud", name: "read_aloud",
         description: "Speak text aloud on this iPhone, for when the owner asks to hear something (a paper's summary, a section). Pass plain spoken sentences. stop: true stops the current reading.",
-        parameters: object(["text": ["type": "string"], "stop": ["type": "boolean"]], [])
+        parameters: (["type": "object", "properties": ["text": ["type": "string"], "stop": ["type": "boolean"]], "required": [String](), "additionalProperties": false] as [String: Any]).mapValues { AnyCodable($0) }
     ) { _, params, _, _ in
         if params["stop"]?.value as? Bool == true {
             await ReadAloud.stop()
