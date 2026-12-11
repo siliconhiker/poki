@@ -226,11 +226,11 @@ enum VaultTools {
         ["type": "object", "properties": properties, "required": required, "additionalProperties": false].mapValues { AnyCodable($0) }
     }
 
-    private static func text(_ string: String, error: Bool = false) -> AgentToolResult {
+    private nonisolated static func text(_ string: String, error: Bool = false) -> AgentToolResult {
         AgentToolResult(content: [.text(TextContent(text: string))], isError: error)
     }
 
-    private static func failed(_ error: Error) -> AgentToolResult {
+    private nonisolated static func failed(_ error: Error) -> AgentToolResult {
         text((error as? LocalizedError)?.errorDescription ?? error.localizedDescription, error: true)
     }
 
